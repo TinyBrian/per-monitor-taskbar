@@ -67,6 +67,7 @@ HICON LoadResourceIcon(HINSTANCE instance, WORD id, int cx) {
 
 struct MonitorRow {
   HWND checkbox = nullptr;
+  HWND disableCheckbox = nullptr;
   HWND fullWorkCheckbox = nullptr;
   taskbar::DisplayState display;
 };
@@ -308,6 +309,7 @@ void StyleAllControls(State *st) {
   StyleControl(st->applyButton, ControlKind::Push, st->dark);
   for (const auto &row : st->monitors) {
     StyleControl(row.checkbox, ControlKind::Check, st->dark);
+    StyleControl(row.disableCheckbox, ControlKind::Check, st->dark);
     StyleControl(row.fullWorkCheckbox, ControlKind::Check, st->dark);
   }
 }
@@ -379,6 +381,7 @@ void Layout(HWND wnd, State *st, UINT dpi) {
     SetControlFont(st->applyButton, font);
     for (const auto &row : st->monitors) {
       SetControlFont(row.checkbox, font);
+      SetControlFont(row.disableCheckbox, font);
       SetControlFont(row.fullWorkCheckbox, font);
     }
     if (previous)
@@ -396,6 +399,8 @@ void Layout(HWND wnd, State *st, UINT dpi) {
   for (const auto &row : st->monitors) {
     MoveControl(row.checkbox, pad, y, contentW, s(24));
     y += s(26);
+    MoveControl(row.disableCheckbox, pad + s(18), y, contentW - s(18), s(22));
+    y += s(24);
     MoveControl(row.fullWorkCheckbox, pad + s(18), y, contentW - s(18), s(22));
     y += s(28);
   }
@@ -449,6 +454,25 @@ void ApplyWindowIcons(HWND wnd, State *st, UINT dpi) {
   }
 }
 
+bool IsChecked(HWND ctrl) {
+  return SendMessageW(ctrl, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+// Sub-options only apply while auto-hide is on. Hiding completely always
+// gives maximized windows the whole monitor, so that box is locked on.
+void SyncRowControls(const MonitorRow &row) {
+  const bool hide = IsChecked(row.checkbox);
+  if (!hide) {
+    SendMessageW(row.disableCheckbox, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(row.fullWorkCheckbox, BM_SETCHECK, BST_UNCHECKED, 0);
+  }
+  const bool disabled = hide && IsChecked(row.disableCheckbox);
+  if (disabled)
+    SendMessageW(row.fullWorkCheckbox, BM_SETCHECK, BST_CHECKED, 0);
+  EnableWindow(row.disableCheckbox, hide ? TRUE : FALSE);
+  EnableWindow(row.fullWorkCheckbox, (hide && !disabled) ? TRUE : FALSE);
+}
+
 void OnCreate(HWND wnd) {
   auto *st = new State();
   SetWindowLongPtrW(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
@@ -462,7 +486,7 @@ void OnCreate(HWND wnd) {
     hInst = app->GetInstance();
 
   st->title = CreateWindowExW(
-      0, L"STATIC", L"Set auto-hide per display:", WS_CHILD | WS_VISIBLE, 0, 0,
+      0, L"STATIC", L"Taskbar behavior per display:", WS_CHILD | WS_VISIBLE, 0, 0,
       0, 0, wnd,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_STATIC_TITLE)), hInst,
       nullptr);
@@ -480,6 +504,7 @@ void OnCreate(HWND wnd) {
     int index = static_cast<int>(st->monitors.size());
     int ctrlId = IDC_MONITOR_BASE + index;
     int fullId = IDC_FULLWORK_BASE + index;
+    int disableId = IDC_DISABLE_BASE + index;
 
     HWND cb = CreateWindowExW(
         0, L"BUTTON", label.c_str(), WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0,
@@ -488,19 +513,27 @@ void OnCreate(HWND wnd) {
     SendMessageW(cb, BM_SETCHECK, disp.autoHide ? BST_CHECKED : BST_UNCHECKED,
                  0);
 
+    HWND disable = CreateWindowExW(
+        0, L"BUTTON", L"Hide completely (never show the taskbar here)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, wnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(disableId)), hInst,
+        nullptr);
+    SendMessageW(disable, BM_SETCHECK,
+                 disp.disabled ? BST_CHECKED : BST_UNCHECKED, 0);
+
     HWND full = CreateWindowExW(
         0, L"BUTTON", L"Maximized windows cover the taskbar area",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, wnd,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(fullId)), hInst, nullptr);
     SendMessageW(full, BM_SETCHECK,
                  disp.fullWorkArea ? BST_CHECKED : BST_UNCHECKED, 0);
-    if (!disp.autoHide)
-      EnableWindow(full, FALSE);
 
     MonitorRow row;
     row.checkbox = cb;
+    row.disableCheckbox = disable;
     row.fullWorkCheckbox = full;
     row.display = std::move(disp);
+    SyncRowControls(row);
     st->monitors.push_back(std::move(row));
   }
 
@@ -559,10 +592,12 @@ void OnApply(HWND wnd) {
       SendMessageW(st->borderlessCheckbox, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
   for (const auto &row : st->monitors) {
-    bool checked = SendMessageW(row.checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    bool fullWork = checked && SendMessageW(row.fullWorkCheckbox, BM_GETCHECK,
-                                            0, 0) == BST_CHECKED;
+    const bool checked = IsChecked(row.checkbox);
+    const bool disabled = checked && IsChecked(row.disableCheckbox);
+    const bool fullWork =
+        checked && (disabled || IsChecked(row.fullWorkCheckbox));
     taskbar::SavePreference(row.display.deviceName, checked);
+    taskbar::SaveDisabledPreference(row.display.deviceName, disabled);
     taskbar::SaveFullWorkAreaPreference(row.display.deviceName, fullWork);
   }
 
@@ -618,15 +653,14 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   case WM_COMMAND: {
     auto *st = reinterpret_cast<State *>(GetWindowLongPtrW(wnd, GWLP_USERDATA));
     if (st && HIWORD(wParam) == BN_CLICKED) {
-      const int index = LOWORD(wParam) - IDC_MONITOR_BASE;
-      if (index >= 0 && index < static_cast<int>(st->monitors.size())) {
-        const bool hide = SendMessageW(st->monitors[index].checkbox,
-                                       BM_GETCHECK, 0, 0) == BST_CHECKED;
-        HWND full = st->monitors[index].fullWorkCheckbox;
-        EnableWindow(full, hide ? TRUE : FALSE);
-        if (!hide)
-          SendMessageW(full, BM_SETCHECK, BST_UNCHECKED, 0);
-        return 0;
+      const int id = LOWORD(wParam);
+      const int count = static_cast<int>(st->monitors.size());
+      for (int base : {IDC_MONITOR_BASE, IDC_DISABLE_BASE}) {
+        const int index = id - base;
+        if (index >= 0 && index < count) {
+          SyncRowControls(st->monitors[index]);
+          return 0;
+        }
       }
     }
     if (LOWORD(wParam) == IDC_APPLY) {

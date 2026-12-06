@@ -85,10 +85,11 @@ Prebuilt binaries are published on the [Releases](https://github.com/nikoleinone
 1. Start `PMT-1.3.0.exe`. An icon appears in the notification area.
 2. **Left-click** the icon to open Settings, or **right-click** for the context menu.
 3. Enable **Auto-hide** per monitor as needed.
-4. Optionally turn on **Maximized windows cover the taskbar area** to fill that display fully. If its off, maximized windows do not cover the taskbar area.
-5. Optionally enable **Enable for borderless windows** if the taskbar should also appear over borderless apps such as Steam. This allows the taskbar to appear on top of borderless games aswell.
-6. Optionally enable **Start with Windows** so the program automatically starts when you start your pc.
-7. Choose **Apply**. Changes apply immediately and the window stays open until you close it.
+4. Optionally turn on **Hide completely** under a monitor's auto-hide option to remove that display's taskbar entirely. The bar never reveals there, and maximized windows always cover the whole display. Use this together with **Show taskbar on all displays** to keep a taskbar only on the screens you choose.
+5. Optionally turn on **Maximized windows cover the taskbar area** to fill that display fully. If its off, maximized windows do not cover the taskbar area.
+6. Optionally enable **Enable for borderless windows** if the taskbar should also appear over borderless apps such as Steam. This allows the taskbar to appear on top of borderless games aswell.
+7. Optionally enable **Start with Windows** so the program automatically starts when you start your pc.
+8. Choose **Apply**. Changes apply immediately and the window stays open until you close it.
 
 The tray menu includes **Reset everything**, which restores taskbar windows, turns off the app’s management state, and removes saved preferences under `HKCU\Software\PerMonitorTaskbar`.
 
@@ -115,14 +116,17 @@ The app turns **off** the global Windows auto-hide state (`SHAppBarMessage` / ap
 | Secondary | `Shell_SecondaryTrayWnd` | Same in-place transparency as primary. Sliding a secondary bar below the monitor edge would paint it onto any display stacked underneath. |
 
 
-A **50 ms** timer polls the cursor. If the pointer lies in a hot zone above the bottom edge of a monitor whose taskbar is managed, the bar is shown (styles restored and redrawn). That zone is **48 px** tall, the same as the default Windows 11 taskbar, so the reserved gap is easy to hit. When the cursor leaves that zone and is not over the taskbar, the bar is hidden again.
+A **50 ms** timer polls the cursor. If the pointer lies in the hot zone of a monitor whose taskbar is managed, the bar is shown (styles restored and redrawn). The hot zone is the taskbar's own rectangle, clipped to its monitor, so it matches the bar's real thickness at any DPI or size and works whichever edge the taskbar is docked to. When the cursor leaves that zone and is not over the taskbar, the bar is hidden again.
 
-If **Maximized windows cover the taskbar area** is on for that monitor, the app sets that monitor's work area to the full display (`SPI_SETWORKAREA`, session only, without a system-wide broadcast - Explorer would treat a broadcast as a request to reserve the taskbar gap again). The reveal zone on that display shrinks to a **2 px** slice at the very bottom edge, so the rest of the strip the taskbar used to occupy stays clickable on the maximized window. Pushing the cursor into that slice raises the taskbar above an ordinary maximized window. Windows treats a borderless window that fills the screen as fullscreen and keeps the taskbar under it. **Enable for borderless windows** overrides that classification so the bar can come up over those windows too. It is off by default.
+A monitor set to **Hide completely** skips the hot zone entirely: the bar is kept transparent and click-through on every tick, and its work area is always expanded to the full display.
+
+If **Maximized windows cover the taskbar area** is on for that monitor, the app sets that monitor's work area to the full display (`SPI_SETWORKAREA`, session only, without a system-wide broadcast - Explorer would treat a broadcast as a request to reserve the taskbar gap again). The reveal zone on that display shrinks to a **2 px** slice at the very edge the taskbar is docked to, so the rest of the strip the taskbar used to occupy stays clickable on the maximized window. Pushing the cursor into that slice raises the taskbar above an ordinary maximized window. Windows treats a borderless window that fills the screen as fullscreen and keeps the taskbar under it. **Enable for borderless windows** overrides that classification so the bar can come up over those windows too. It is off by default.
 
 Preferences are stored in the registry:
 
 - `HKCU\Software\PerMonitorTaskbar\Monitors` - DWORD per display device name (`1` = auto-hide on, `0` = off).
 - `HKCU\Software\PerMonitorTaskbar\FullWorkArea` - DWORD per display device name (`1` = maximized windows cover the taskbar while that display auto-hides).
+- `HKCU\Software\PerMonitorTaskbar\Disabled` - DWORD per display device name (`1` = taskbar never shown on that display; requires auto-hide on).
 - `HKCU\Software\PerMonitorTaskbar` value `Borderless` - DWORD (`1` = the taskbar may appear over borderless windows, `0` or missing = off).
 
 ### Crash recovery
@@ -140,6 +144,7 @@ Additional safeguards:
 ## Limitations
 
 - **Multi-taskbar setup:** Per-monitor behavior requires a taskbar on each display (Windows **Show taskbar on all displays**).
+- **Keyboard access to a hidden bar:** On a display set to **Hide completely**, the bar is invisible but still exists, so shortcuts such as **Win+T** or **Win+B** can still move keyboard focus to it.
 - **Force-kill and removed binary:** If the process is terminated forcibly and the executable is deleted before a normal restart of the app, a managed taskbar can remain invisible until Explorer is restarted or the system is rebooted. An expanded work area stays full for the rest of the session in that same case; starting the app again, or signing out, puts it back.
 
 ## Troubleshooting

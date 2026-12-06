@@ -22,6 +22,8 @@ constexpr const wchar_t *kAppKey = L"Software\\PerMonitorTaskbar";
 constexpr const wchar_t *kPrefsKey = L"Software\\PerMonitorTaskbar\\Monitors";
 constexpr const wchar_t *kFullWorkAreaKey = L"Software\\PerMonitorTaskbar\\FullWorkArea";
 constexpr const wchar_t *kWorkAreaKey = L"Software\\PerMonitorTaskbar\\WorkArea";
+constexpr const wchar_t *kDisabledKey = L"Software\\PerMonitorTaskbar\\Disabled";
+// Fallback reveal strip, used only when the taskbar rectangle cannot be read.
 constexpr int kHotZonePixels = 48;
 constexpr int kEdgeHotZonePixels = 2;
 // Shell fullscreen detection uses a couple of pixels of slop.
@@ -85,6 +87,16 @@ std::optional<bool> LoadFullWorkArea(const std::wstring &deviceName) {
   return std::nullopt;
 }
 
+std::optional<bool> LoadDisabled(const std::wstring &deviceName) {
+  RegKey key;
+  if (!key.Open(HKEY_CURRENT_USER, kDisabledKey))
+    return std::nullopt;
+  auto val = key.ReadDword(deviceName.c_str());
+  if (val.has_value())
+    return *val != 0;
+  return std::nullopt;
+}
+
 bool LoadBorderless() {
   RegKey key;
   if (!key.Open(HKEY_CURRENT_USER, kAppKey))
@@ -114,6 +126,8 @@ struct ManagedTaskbar {
   RECT reservedWorkArea;
   bool hidden;
   bool fullWorkArea;
+  // Never revealed. Implies fullWorkArea.
+  bool disabled = false;
   LONG_PTR originalExStyle;
   // GetTickCount64 deadline. A failed work-area change must not be retried
   // on every timer tick.
@@ -127,15 +141,52 @@ std::vector<HWND> g_covering;
 bool g_active = false;
 bool g_borderless = false;
 
-bool IsCursorInHotZone(const POINT &pt, const ManagedTaskbar &mt) {
-  if (pt.x < mt.monitorBounds.left || pt.x >= mt.monitorBounds.right)
-    return false;
-  // Stay inside this monitor. A stacked display below shares this bottom
-  // edge, so y >= bottom - hotZone without an upper bound would treat the
-  // entire monitor below as a reveal zone.
-  const int zone = mt.fullWorkArea ? kEdgeHotZonePixels : kHotZonePixels;
-  return pt.y >= mt.monitorBounds.bottom - zone &&
-         pt.y < mt.monitorBounds.bottom;
+enum class Edge { Top, Bottom, Left, Right };
+
+// Which monitor edge a taskbar rectangle (already clipped to the monitor)
+// is docked to. A bar wider than it is tall is horizontal.
+Edge EdgeOf(const RECT &monitor, const RECT &bar) {
+  const int width = bar.right - bar.left;
+  const int height = bar.bottom - bar.top;
+  if (height <= width)
+    return (bar.top - monitor.top) <= (monitor.bottom - bar.bottom)
+               ? Edge::Top
+               : Edge::Bottom;
+  return (bar.left - monitor.left) <= (monitor.right - bar.right) ? Edge::Left
+                                                                  : Edge::Right;
+}
+
+// The reveal zone follows the taskbar's real rectangle, so it matches the
+// bar's thickness at any DPI or size and works on any docking edge. Clipping
+// to this monitor keeps a stacked display that shares the edge out of it.
+bool IsCursorInHotZone(const POINT &pt, const ManagedTaskbar &mt,
+                       const RECT &barRect) {
+  RECT bar{};
+  if (!IntersectRect(&bar, &mt.monitorBounds, &barRect)) {
+    bar = mt.monitorBounds;
+    bar.top = bar.bottom - kHotZonePixels;
+  }
+
+  RECT zone = bar;
+  if (mt.fullWorkArea) {
+    // Maximized windows own the strip, so only a thin slice at the very
+    // edge reveals the bar.
+    switch (EdgeOf(mt.monitorBounds, bar)) {
+    case Edge::Top:
+      zone.bottom = zone.top + kEdgeHotZonePixels;
+      break;
+    case Edge::Bottom:
+      zone.top = zone.bottom - kEdgeHotZonePixels;
+      break;
+    case Edge::Left:
+      zone.right = zone.left + kEdgeHotZonePixels;
+      break;
+    case Edge::Right:
+      zone.left = zone.right - kEdgeHotZonePixels;
+      break;
+    }
+  }
+  return PtInRect(&zone, pt) != 0;
 }
 
 void RestoreWindowVisuals(HWND hwnd, std::optional<LONG_PTR> originalExStyle) {
@@ -294,20 +345,19 @@ RECT ReservedFromTaskbar(const RECT &monitor, const RECT &taskbar) {
     return monitor;
 
   RECT work = monitor;
-  if (height <= width) {
-    const int fromTop = inter.top - monitor.top;
-    const int fromBottom = monitor.bottom - inter.bottom;
-    if (fromTop <= fromBottom)
-      work.top = inter.bottom;
-    else
-      work.bottom = inter.top;
-  } else {
-    const int fromLeft = inter.left - monitor.left;
-    const int fromRight = monitor.right - inter.right;
-    if (fromLeft <= fromRight)
-      work.left = inter.right;
-    else
-      work.right = inter.left;
+  switch (EdgeOf(monitor, inter)) {
+  case Edge::Top:
+    work.top = inter.bottom;
+    break;
+  case Edge::Bottom:
+    work.bottom = inter.top;
+    break;
+  case Edge::Left:
+    work.left = inter.right;
+    break;
+  case Edge::Right:
+    work.right = inter.left;
+    break;
   }
   return work;
 }
@@ -561,7 +611,9 @@ BOOL CALLBACK CollectCoveringProc(HWND hwnd, LPARAM) {
     return TRUE;
 
   for (const auto &mt : g_managed) {
-    if (!mt.fullWorkArea || !IsWindow(mt.hwnd))
+    // A disabled bar never comes up, so it never has to beat a fullscreen
+    // classification.
+    if (!mt.fullWorkArea || mt.disabled || !IsWindow(mt.hwnd))
       continue;
     if (!CoversMonitor(hwnd, mt.monitorBounds) || IsCloaked(hwnd))
       continue;
@@ -577,7 +629,7 @@ void RefreshCoveringWindows() {
   if (!g_borderless)
     return;
   for (const auto &mt : g_managed) {
-    if (mt.fullWorkArea && IsWindow(mt.hwnd)) {
+    if (mt.fullWorkArea && !mt.disabled && IsWindow(mt.hwnd)) {
       EnumWindows(CollectCoveringProc, 0);
       return;
     }
@@ -695,8 +747,10 @@ std::vector<DisplayState> QueryDisplays() {
 
     auto pref = LoadPreference(mon.deviceName);
     ds.autoHide = pref.value_or(globalState);
+    ds.disabled = ds.autoHide && LoadDisabled(mon.deviceName).value_or(false);
     ds.fullWorkArea =
-        ds.autoHide && LoadFullWorkArea(mon.deviceName).value_or(false);
+        ds.autoHide && (ds.disabled ||
+                        LoadFullWorkArea(mon.deviceName).value_or(false));
 
     result.push_back(std::move(ds));
   }
@@ -739,6 +793,12 @@ void SaveFullWorkAreaPreference(const std::wstring &deviceName,
   RegKey key;
   if (key.Create(HKEY_CURRENT_USER, kFullWorkAreaKey))
     key.WriteDword(deviceName.c_str(), fullWorkArea ? 1u : 0u);
+}
+
+void SaveDisabledPreference(const std::wstring &deviceName, bool disabled) {
+  RegKey key;
+  if (key.Create(HKEY_CURRENT_USER, kDisabledKey))
+    key.WriteDword(deviceName.c_str(), disabled ? 1u : 0u);
 }
 
 bool GetEnableBorderless() { return LoadBorderless(); }
@@ -818,12 +878,15 @@ void ApplyPreferences() {
           mt.reservedWorkArea = {};
           mt.hidden = false;
           mt.fullWorkArea = false;
+          mt.disabled = LoadDisabled(mon.deviceName).value_or(false);
           mt.originalExStyle = origEx;
           mt.workAreaRetryAfter = 0;
+          const bool wantFull =
+              mt.disabled || LoadFullWorkArea(mon.deviceName).value_or(false);
           g_managed.push_back(std::move(mt));
           g_active = true;
           MarkManagedDirty(mon.isPrimary, origEx);
-          if (LoadFullWorkArea(mon.deviceName).value_or(false))
+          if (wantFull)
             ArmFullWorkArea(g_managed.back());
         }
         break;
@@ -855,7 +918,17 @@ void Enforce() {
 
     MaintainWorkArea(mt);
 
-    bool inHotZone = IsCursorInHotZone(cursor, mt);
+    // Explorer can repaint or restyle the bar on its own, so keep forcing
+    // it invisible rather than hiding once.
+    if (mt.disabled) {
+      if (!mt.hidden || !IsEffectivelyHidden(mt.hwnd))
+        DoHide(mt);
+      continue;
+    }
+
+    RECT rc{};
+    GetWindowRect(mt.hwnd, &rc);
+    bool inHotZone = IsCursorInHotZone(cursor, mt, rc);
 
     if (mt.hidden) {
       if (inHotZone)
@@ -863,8 +936,6 @@ void Enforce() {
       else if (!IsEffectivelyHidden(mt.hwnd))
         DoHide(mt);
     } else {
-      RECT rc;
-      GetWindowRect(mt.hwnd, &rc);
       bool cursorInTaskbar = PtInRect(&rc, cursor) != 0;
 
       if (!inHotZone && !cursorInTaskbar)

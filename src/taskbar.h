@@ -14,6 +14,9 @@ struct DisplayState {
   // Honored only while autoHide is on. Maximized windows then use the whole
   // monitor, and the taskbar draws on top of them when revealed.
   bool fullWorkArea = false;
+  // Honored only while autoHide is on. The taskbar is never revealed on this
+  // display, and maximized windows always use the whole monitor.
+  bool disabled = false;
 };
 
 // Saved per-monitor preference when one exists, otherwise the global
@@ -23,6 +26,7 @@ std::vector<DisplayState> QueryDisplays();
 void SavePreference(const std::wstring &deviceName, bool autoHide);
 void SaveFullWorkAreaPreference(const std::wstring &deviceName,
                                 bool fullWorkArea);
+void SaveDisabledPreference(const std::wstring &deviceName, bool disabled);
 
 // When on, a borderless window that covers the monitor does not keep the
 // taskbar underneath it. Off by default so a click at the bottom of a
